@@ -366,8 +366,36 @@ export function createSyncService(deps: SyncDeps) {
     summary.updated++;
   }
 
-  /** 送信元カレンダー 1 つ分を同期する */
-  async function syncSourceCalendar(
+  /** 送信元カレンダーごとの実行中の同期（同じカレンダーの同期を順番に走らせる） */
+  const running = new Map<string, Promise<unknown>>();
+
+  /**
+   * 送信元カレンダー 1 つ分を同期する。同じカレンダーの同期が実行中なら、終わってから走らせる。
+   * 同時に走ると、どちらも「まだミラーが無い」と判断して同じ予定のミラーを二重に作るため
+   * （変更通知と 10 分ごとの同期が重なったときなど）
+   */
+  function syncSourceCalendar(
+    uid: string,
+    group: SourceGroup,
+    accountsById: Map<string, LinkedAccount>,
+    full: boolean,
+  ): Promise<SyncSummary> {
+    const key = `${uid}|${syncStateId(group.account.id, group.calendarId)}`;
+    const previous = running.get(key) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => syncSourceCalendarNow(uid, group, accountsById, full));
+    running.set(key, next);
+    const cleanup = () => {
+      if (running.get(key) === next) {
+        running.delete(key);
+      }
+    };
+    next.then(cleanup, cleanup);
+    return next;
+  }
+
+  async function syncSourceCalendarNow(
     uid: string,
     group: SourceGroup,
     accountsById: Map<string, LinkedAccount>,
@@ -454,6 +482,17 @@ export function createSyncService(deps: SyncDeps) {
     const targetClients = new Map<string, CalendarClient>();
     const ruleErrors = new Map<string, string>();
 
+    // 同期先の連携が切れている同期設定は、再連携するまで書き込みを試さずエラーのままにする。
+    // 試すと予定が変わった回だけ失敗し、変わらない回は成功扱いになって、
+    // 「同期エラー」と「復旧」の通知が交互に出ていたため
+    for (const rule of group.rules) {
+      const target = accountsById.get(rule.target.accountId);
+      if (target?.status === "reauth_required") {
+        ruleErrors.set(rule.id, `同期先の再連携が必要: ${target.email}`);
+        summary.errors.push(`${rule.name}: 同期先の再連携が必要`);
+      }
+    }
+
     for (const event of fetched.events) {
       if (event.id) {
         seenEventIds.add(event.id);
@@ -488,6 +527,22 @@ export function createSyncService(deps: SyncDeps) {
           const message = describeError(error);
           if (error instanceof AuthRevokedError) {
             await markAccountReauthRequired(uid, targetAccount);
+            // 同じ同期先を使うほかの同期設定も、この同期の中で書き込みを試さない
+            accountsById.set(targetAccount.id, {
+              ...targetAccount,
+              status: "reauth_required",
+            });
+            for (const other of group.rules) {
+              if (
+                other.target.accountId === targetAccount.id &&
+                !ruleErrors.has(other.id)
+              ) {
+                ruleErrors.set(
+                  other.id,
+                  `同期先の再連携が必要: ${targetAccount.email}`,
+                );
+              }
+            }
           }
           ruleErrors.set(rule.id, `同期先への反映に失敗: ${message}`);
           summary.errors.push(`${rule.name}: ${message}`);
@@ -579,8 +634,12 @@ export function createSyncService(deps: SyncDeps) {
     }
 
     const now = deps.now();
+    // 同期の間に通知チャネルが張り直されていることがある（毎日 3:30 は張り直しと 10 分ごとの同期が重なる）。
+    // 同期の最初に読んだ値で保存すると新しいチャネルの記録を古い値で上書きし、
+    // 止められないチャネルが残って通知が二重に届くため、保存の直前に読み直して同期の項目だけ変える
+    const latest = (await stores.syncStates.get(uid, stateId)) ?? state;
     await stores.syncStates.upsert(uid, {
-      ...state,
+      ...latest,
       syncToken: fetched.nextSyncToken ?? state.syncToken,
       lastFullSyncAt: usedFull ? now : state.lastFullSyncAt,
       lastIncrementalSyncAt: usedFull ? state.lastIncrementalSyncAt : now,
@@ -781,8 +840,9 @@ export function createSyncService(deps: SyncDeps) {
           token,
           expiresAt: watch.expiresAt,
         });
+        const latest = (await stores.syncStates.get(uid, stateId)) ?? state;
         await stores.syncStates.upsert(uid, {
-          ...state,
+          ...latest,
           channelId,
           resourceId: watch.resourceId,
           channelToken: token,
@@ -816,6 +876,28 @@ export function createSyncService(deps: SyncDeps) {
     }
     if (notification.resourceState === "sync") {
       // チャネル登録直後の確認通知
+      return { handled: true };
+    }
+    // 張り直したあとも生きている古いチャネルからの通知は、同期せずにチャネルを止める
+    // （同じカレンダーの通知が二重に届き、同期が重なってミラーを二重に作る原因になるため）
+    const state = await stores.syncStates.get(
+      channel.uid,
+      syncStateId(channel.accountId, channel.calendarId),
+    );
+    if (state?.channelId && state.channelId !== channel.id) {
+      const account = await stores.accounts.get(channel.uid, channel.accountId);
+      if (account) {
+        await deps
+          .calendarFor(account)
+          .stopChannel(channel.id, channel.resourceId)
+          .catch(() => undefined);
+      }
+      await stores.channels.delete(channel.id);
+      logger.info("使われていない通知チャネルを止めました", {
+        uid: channel.uid,
+        channelId: channel.id,
+        current: state.channelId,
+      });
       return { handled: true };
     }
     const { groups, accountsById } = await groupSources(
