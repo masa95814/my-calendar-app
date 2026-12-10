@@ -63,7 +63,7 @@ export default function AccountsScreen() {
   const confirmUnlink = async (account: LinkedAccount) => {
     const ok = await confirmAction({
       title: "連携を解除しますか？",
-      message: `${account.email} のカレンダーへのアクセス権を取り消します。このアカウントに作成したミラー予定も削除し、関わる同期設定は無効になります。`,
+      message: `${account.email} のカレンダーへのアクセス権を取り消します。このアカウントが関わるミラー予定のうち、これからの予定の分は削除します（終わった予定の分は残ります）。関わる同期設定は無効になります。`,
       confirmLabel: "解除する",
     });
     if (!ok) {

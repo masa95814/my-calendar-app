@@ -324,7 +324,8 @@ export function RuleEditor({
   async function confirmDelete(id: string) {
     const ok = await confirmAction({
       title: "この同期設定を削除しますか？",
-      message: "この操作は取り消せません。",
+      message:
+        "この同期設定で作ったミラー予定のうち、これからの予定の分は削除します（終わった予定の分は同期先に残ります）。この操作は取り消せません。",
       confirmLabel: "削除する",
     });
     if (!ok) {

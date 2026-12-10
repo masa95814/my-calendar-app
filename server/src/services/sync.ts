@@ -725,14 +725,30 @@ export function createSyncService(deps: SyncDeps) {
   }
 
   /** ミラー対応表に従って同期先の予定を削除する。削除できた件数を返す */
+  /**
+   * ミラー予定を消す。終わった予定のミラーは履歴として残す（同期設定を止めても、
+   * これまでの予定の記録は同期先のカレンダーに残したいため）。
+   * keepRecordsOfPast が true なら、残したミラーの対応表も残す（無効化のあと有効に戻したとき、
+   * 掃除で消されないように）。削除・連携解除では対応表は消す
+   */
   async function deleteMirrors(
     uid: string,
     records: MirrorRecord[],
     accountsById: Map<string, LinkedAccount>,
+    options: { keepRecordsOfPast: boolean },
   ): Promise<number> {
     let deleted = 0;
     const clients = new Map<string, CalendarClient>();
+    const now = deps.now().getTime();
     for (const record of records) {
+      // 元予定の終了時刻が分からない対応表は、終了時刻を持つようになる前（2026-09-24 以前）に作られ、
+      // それ以降の同期でも同期範囲に入らなかったもの = 過去の予定のミラーとして扱う
+      if (!record.sourceEndAt || record.sourceEndAt.getTime() <= now) {
+        if (!options.keepRecordsOfPast) {
+          await stores.mirrors.delete(uid, record.id);
+        }
+        continue;
+      }
       const targetAccount = accountsById.get(record.targetAccountId);
       if (targetAccount) {
         try {
@@ -762,23 +778,37 @@ export function createSyncService(deps: SyncDeps) {
     return deleted;
   }
 
+  /** 同期設定を無効化・削除したときに呼ぶ。これからの予定のミラーだけを消す */
   async function deleteMirrorsForRule(
     uid: string,
     ruleId: string,
+    options: { keepRecordsOfPast: boolean } = { keepRecordsOfPast: false },
   ): Promise<number> {
     const accounts = await stores.accounts.list(uid);
     const records = await stores.mirrors.listByRule(uid, ruleId);
-    return deleteMirrors(uid, records, new Map(accounts.map((a) => [a.id, a])));
+    return deleteMirrors(
+      uid,
+      records,
+      new Map(accounts.map((a) => [a.id, a])),
+      options,
+    );
   }
 
-  /** 連携解除の前に呼ぶ（同期先のトークンが失効する前に消す） */
+  /** 連携解除の前に呼ぶ（同期先のトークンが失効する前に、これからの予定のミラーを消す） */
   async function deleteMirrorsForAccount(
     uid: string,
     accountId: string,
   ): Promise<number> {
     const accounts = await stores.accounts.list(uid);
     const records = await stores.mirrors.listByAccount(uid, accountId);
-    return deleteMirrors(uid, records, new Map(accounts.map((a) => [a.id, a])));
+    return deleteMirrors(
+      uid,
+      records,
+      new Map(accounts.map((a) => [a.id, a])),
+      {
+        keepRecordsOfPast: false,
+      },
+    );
   }
 
   /**

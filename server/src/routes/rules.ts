@@ -140,13 +140,15 @@ export function ruleRoutes(deps: RuleRouteDeps) {
     const rule = buildRule(parsed.data, accounts, existing, deps.now());
     await deps.stores.rules.update(uid, rule);
     logger.info("同期設定を更新しました", { uid, ruleId });
-    // 設定が変わったので範囲内を再評価する。無効化されたらミラー予定を消す
+    // 設定が変わったので範囲内を再評価する。無効化されたら、これからの予定のミラーを消す（過去の分は残す）
     let summary;
     if (rule.enabled) {
       summary = await deps.sync.syncRule(uid, rule.id, true);
     } else if (existing.enabled) {
-      const deleted = await deps.sync.deleteMirrorsForRule(uid, rule.id);
-      logger.info("同期設定を無効化し、ミラー予定を削除しました", {
+      const deleted = await deps.sync.deleteMirrorsForRule(uid, rule.id, {
+        keepRecordsOfPast: true,
+      });
+      logger.info("同期設定を無効化し、これからの予定のミラーを削除しました", {
         uid,
         ruleId,
         deleted,
