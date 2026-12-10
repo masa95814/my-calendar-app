@@ -760,3 +760,71 @@ describe("同期エンジン: 同期先の連携が切れたとき", () => {
     expect(h.notifications).toHaveLength(3);
   });
 });
+
+describe("同期エンジン: 止めたときに過去のミラーを残す", () => {
+  // 2026-09-24 14:00（日本時間）。meeting() の既定（同日 10:00〜11:00）はもう終わっている
+  const afternoon = new Date("2026-09-24T05:00:00Z");
+  const tomorrow = {
+    start: { dateTime: "2026-09-25T10:00:00+09:00" },
+    end: { dateTime: "2026-09-25T11:00:00+09:00" },
+  };
+
+  async function setupPastAndFuture() {
+    const h = buildTestApp();
+    await seedAccounts(h);
+    h.clock.now = afternoon;
+    h.calendars.put("acc-a", "primary", meeting("evt-past"));
+    h.calendars.put("acc-a", "primary", meeting("evt-future", tomorrow));
+    const { rule } = await createRule(h);
+    expect(mirrorsInB(h)).toHaveLength(2);
+    return { h, rule };
+  }
+  const sourceIds = (h: TestHarness) =>
+    mirrorsInB(h).map((m) => m.extendedProperties?.private?.mcaSourceEventId);
+
+  it("無効化しても終わった予定のミラーは残し、有効に戻しても重複しない", async () => {
+    const { h, rule } = await setupPastAndFuture();
+    await h.app.request(`/api/rules/${rule.id}`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ ...ruleInput, enabled: false }),
+    });
+    expect(sourceIds(h)).toEqual(["evt-past"]);
+    // 有効に戻したときに掃除で消されないよう、残したミラーの対応表も残す
+    expect(
+      (await h.stores.mirrors.listByRule("owner-uid", rule.id)).map(
+        (r) => r.sourceEventId,
+      ),
+    ).toEqual(["evt-past"]);
+
+    await h.app.request(`/api/rules/${rule.id}`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify(ruleInput),
+    });
+    expect(sourceIds(h).sort()).toEqual(["evt-future", "evt-past"]);
+  });
+
+  it("同期設定を削除しても終わった予定のミラーは残す（対応表は消す）", async () => {
+    const { h, rule } = await setupPastAndFuture();
+    await h.app.request(`/api/rules/${rule.id}`, {
+      method: "DELETE",
+      headers: ownerHeaders,
+    });
+    expect(sourceIds(h)).toEqual(["evt-past"]);
+    expect(
+      await h.stores.mirrors.listByRule("owner-uid", rule.id),
+    ).toHaveLength(0);
+  });
+
+  it("送信元の連携を解除しても、同期先の終わった予定のミラーは残す", async () => {
+    const { h } = await setupPastAndFuture();
+    const res = await h.app.request("/api/accounts/acc-a", {
+      method: "DELETE",
+      headers: ownerHeaders,
+    });
+    expect(res.status).toBe(204);
+    expect(sourceIds(h)).toEqual(["evt-past"]);
+    expect(h.stores.mirrors.data.size).toBe(0);
+  });
+});
